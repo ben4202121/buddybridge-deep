@@ -1,164 +1,126 @@
 # ==================== BuddyBridge Deep - DSH ACP backend one-click setup ====================
 # Usage (run in buddybridge-deep dir, normal PowerShell/terminal):
 #   powershell -ExecutionPolicy Bypass -File scripts/setup-acp.ps1
-# Optional params (defaults match dsh 0.1.0-rc.7):
-#   -Provider deepseek
+# Optional params:
+#   -Provider deepseek-official
 #   -Model deepseek-v4-flash
-# Idempotent: skips work already done.
+# Idempotent: rewrites the two profile files, never touches anything else.
+#
+# What it does (matches src/backend/setup.ts):
+#   dsh >= 0.2 ships ACP as the official profile bundle @deepseek-ai/dsh-acp-app.
+#   The profile only needs:
+#     %DSH_HOME%\profiles\acp\package.json        -> bundles: dsh-base + dsh-acp-app
+#     %DSH_HOME%\profiles\acp\cordis.patch.yml    -> user layer: only acp provider/model
+#   Start command: dsh --profile acp
+#   No pnpm, no node_modules, no dsh-acp-demo (it stopped at 0.1.x and its tree
+#   lacks dsh-llm-deepseek / dsh-fs-sandbox / dsh-tool-fs -> exit code 1, no file tools).
+#
 # NOTE: File is PURE ASCII on purpose - Windows PowerShell 5.1 reads .ps1 as ANSI,
 #       and UTF-8 Chinese comments break variable parsing. Keep it ASCII.
 
 param(
-    [string]$Provider = "deepseek",
-    [string]$Model = "deepseek-v4-flash",
-    [string]$DemoVersion = "0.1.0-rc.7"
+    [string]$Provider = "deepseek-official",
+    [string]$Model = "deepseek-v4-flash"
 )
 
 $ErrorActionPreference = "Stop"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE ".dsh" }
 $profileDir = Join-Path $dshHome "profiles\acp"
-$cordisPath = Join-Path $profileDir "cordis.yml"
+$packageJsonPath = Join-Path $profileDir "package.json"
+$patchPath = Join-Path $profileDir "cordis.patch.yml"
 
-Write-Host "== BuddyBridge Deep ACP backend setup =="
+if ($Provider -notmatch '^[A-Za-z0-9._-]+$') { Write-Host "[FAIL] illegal Provider"; exit 1 }
+if ($Model -notmatch '^[A-Za-z0-9._-]+$') { Write-Host "[FAIL] illegal Model"; exit 1 }
+
+Write-Host "== BuddyBridge Deep ACP backend setup (bundle profile) =="
 
 # 1. dsh check
 Write-Host "[1/4] checking dsh ..."
 $dsh = Get-Command dsh -ErrorAction SilentlyContinue
-if (-not $dsh) { Write-Host "[FAIL] dsh not found. Please install DeepSeek Harness first."; exit 1 }
+if (-not $dsh) {
+    Write-Host "[FAIL] dsh not found. Install first: npm install -g @deepseek-ai/dsh"
+    exit 1
+}
 Write-Host "      dsh: $($dsh.Source)"
 
-# 2. pnpm check / install
-Write-Host "[2/4] checking pnpm ..."
-$pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
-if (-not $pnpm) {
-    Write-Host "      pnpm not found, installing globally via npm ..."
-    npm install -g pnpm
-    if ($LASTEXITCODE -ne 0) { Write-Host "[FAIL] pnpm install failed"; exit 1 }
+# 2. version gate: bundle-based ACP needs dsh >= 0.2
+Write-Host "[2/4] checking dsh version (need >= 0.2.0) ..."
+$verRaw = (& dsh --version 2>&1 | Out-String)
+$m = [regex]::Match($verRaw, '(\d+)\.(\d+)\.(\d+)')
+if (-not $m.Success) {
+    Write-Host "[FAIL] cannot parse dsh version from: $($verRaw.Trim())"
+    exit 1
 }
-Write-Host "      pnpm: $(& pnpm --version)"
+$major = [int]$m.Groups[1].Value
+$minor = [int]$m.Groups[2].Value
+$patch = [int]$m.Groups[3].Value
+$tooOld = ($major -lt 0) -or ($major -eq 0 -and $minor -lt 2)
+if ($tooOld) {
+    Write-Host "[FAIL] dsh $major.$minor.$patch is too old; needs >= 0.2.0."
+    Write-Host "       Upgrade with: npm install -g @deepseek-ai/dsh@latest"
+    exit 1
+}
+Write-Host "      dsh version: $major.$minor.$patch (ok)"
 
-# 3. add ACP demo to acp profile
-Write-Host "[3/4] configuring acp profile ..."
-$pkgJson = Join-Path $profileDir "package.json"
-$needAdd = $true
-if (Test-Path $pkgJson) {
-    $content = Get-Content $pkgJson -Raw
-    if ($content -match "dsh-acp-demo") { $needAdd = $false }
-}
-if ($needAdd) {
-    dsh plugin --profile acp add "@deepseek-ai/dsh-acp-demo@$DemoVersion"
-    if ($LASTEXITCODE -ne 0) { Write-Host "[FAIL] dsh plugin install failed (see error above)"; exit 1 }
-} else {
-    Write-Host "      demo already in profile, skipping"
-}
+# 3. write profile files
+Write-Host "[3/4] writing profile to $profileDir ..."
+New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
 
-# 3b. enable autoInstallPeers + allow koffi native build (pnpm 11 reads from pnpm-workspace.yaml)
-$wsYaml = Join-Path $profileDir "pnpm-workspace.yaml"
-$wsContent = if (Test-Path $wsYaml) { Get-Content $wsYaml -Raw } else { "" }
-if ($wsContent -match "autoInstallPeers:\s*false") {
-    $wsContent = $wsContent -replace "autoInstallPeers:\s*false", "autoInstallPeers: true"
-    Write-Host "      enabled autoInstallPeers"
-}
-if ($wsContent -notmatch "koffi:\s*true") {
-    $lines = $wsContent -split "`r?`n" | Where-Object {
-        $_ -notmatch "^\s*onlyBuiltDependencies:" -and
-        $_ -notmatch "^\s+-\s" -and
-        $_ -notmatch "^\s*allowBuilds:" -and
-        $_ -notmatch "^\s*koffi:"
+$packageJson = @"
+{
+  "name": "dsh-profile-acp",
+  "private": true,
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-acp-app"
+      ]
     }
-    $wsContent = ($lines -join "`n").TrimEnd() + "`n`nallowBuilds:`n  koffi: true`n"
-    Write-Host "      allowed koffi build script (allowBuilds: koffi: true)"
-}
-[System.IO.File]::WriteAllText($wsYaml, $wsContent, $utf8NoBom)
-
-# 3b2. normalize profile package.json: drop stale pnpm field, force UTF-8 without BOM
-#      (BOM makes dsh's JSON.parse throw "Unexpected token '<feff>'")
-$pkgObj = Get-Content $pkgJson -Raw | ConvertFrom-Json
-if ($pkgObj.pnpm) {
-    $pkgObj.PSObject.Properties.Remove("pnpm")
-}
-[System.IO.File]::WriteAllText($pkgJson, ($pkgObj | ConvertTo-Json -Depth 8), $utf8NoBom)
-Write-Host "      normalized profile package.json (UTF-8, no BOM)"
-
-# 3c. install (pulls peer deps + rebuilds koffi); ERR_PNPM_IGNORED_BUILDS alone is not fatal
-Push-Location $profileDir
-$installOut = & pnpm install 2>&1
-$installExit = $LASTEXITCODE
-Pop-Location
-$outText = $installOut -join "`n"
-if ($installExit -ne 0 -and -not ($outText -match "ERR_PNPM_IGNORED_BUILDS")) {
-    Write-Host "[FAIL] pnpm install (peers) failed"; exit 1
+  }
 }
 
-# 4. generate cordis.yml (regenerate if it still has old relative ./.sessions)
-Write-Host "[4/4] generating cordis.yml ..."
-$sessionsRoot = Join-Path $profileDir ".sessions"
-$cordisContent = @"
-- id: llm-deepseek
-  name: '@deepseek-ai/dsh-llm-deepseek'
-  config:
-    thinking: enabled
-    models:
-      - id: $Model
-- id: system-prompt
-  name: '@deepseek-ai/dsh-system-prompt'
-  config:
-    persona: >-
-      You are a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}.
-- id: agent-instructions
-  name: '@deepseek-ai/dsh-agent-instructions'
-  config:
-    maxBytes: 65536
-- id: sandbox-policy
-  name: '@deepseek-ai/dsh-sandbox-policy'
-  config:
-    mode: workspace-write
-    workspaceRoot: !!js process.cwd()
-- id: approval
-  name: '@deepseek-ai/dsh-user-approval'
-  config:
-    policy: ask
-- id: fs-sandbox
-  name: '@deepseek-ai/dsh-fs-sandbox'
-  config:
-    cwd: !!js process.cwd()
-- id: acp-demo
-  name: '@deepseek-ai/dsh-acp-demo'
-  config:
-    provider: deepseek-official
-    model: $Model
-    persistenceRoot: $sessionsRoot
-    workspaceContext: false
 "@
-$needWrite = $true
-if (Test-Path $cordisPath) {
-    $existing = Get-Content $cordisPath -Raw
-    # if already a valid plugin tree (top-level array containing acp-demo) skip; old map format gets rewritten
-    if ($existing.TrimStart().StartsWith("-") -and $existing -match "acp-demo") {
-        Write-Host "      cordis.yml already a valid plugin tree, skipping"
-        $needWrite = $false
-    }
-}
-if ($needWrite) {
-    [System.IO.File]::WriteAllText($cordisPath, $cordisContent, $utf8NoBom)
-    Write-Host "      wrote plugin-tree cordis.yml (top-level array)"
-}
-Write-Host "      $cordisPath"
+[System.IO.File]::WriteAllText($packageJsonPath, $packageJson, $utf8NoBom)
+Write-Host "      wrote package.json (bundles: dsh-base + dsh-acp-app)"
 
-$demoBin = Join-Path $profileDir "node_modules\@deepseek-ai\dsh-acp-demo\lib\bin.js"
+$patchYml = @"
+# BuddyBridge Deep generated user layer (overwritten by every setup run).
+# Base plugins and tools come from the dsh-base + dsh-acp-app bundles.
+# Only the ACP model route is overridden here.
+
+- id: acp
+  config:
+    provider: $Provider
+    model: $Model
+
+"@
+[System.IO.File]::WriteAllText($patchPath, $patchYml, $utf8NoBom)
+Write-Host "      wrote cordis.patch.yml (provider=$Provider model=$Model)"
+
+# 4. verify: the composed tree must carry the ACP bundle and the file tools
+Write-Host "[4/4] verifying profile tree (dsh --profile acp --dump-config) ..."
+$dumpRaw = (& dsh --profile acp --dump-config 2>&1 | Out-String)
+$dumpCode = $LASTEXITCODE
+if ($dumpCode -ne 0) {
+    Write-Host "[FAIL] profile tree failed to load:"
+    Write-Host $dumpRaw
+    exit 1
+}
+$missing = @()
+foreach ($marker in @("@deepseek-ai/dsh-acp-app", "dsh-tool-fs")) {
+    if ($dumpRaw -notlike "*$marker*") { $missing += $marker }
+}
+if ($missing.Count -gt 0) {
+    Write-Host "[FAIL] composed tree is missing: $($missing -join ', ')"
+    exit 1
+}
+Write-Host "      ok: ACP transport + file tools are mounted"
+
 Write-Host ""
-Write-Host "[OK] Setup complete!"
+Write-Host "Done. Set the ACP command in the plugin settings to:"
 Write-Host ""
-Write-Host "IMPORTANT: dsh --profile acp does NOT load the ACP server (demo is not a bundle)."
-Write-Host "Use the standalone demo bin as the ACP command:"
+Write-Host "    dsh --profile acp"
 Write-Host ""
-Write-Host "  node $demoBin -c $cordisPath"
-Write-Host ""
-Write-Host "Smoke test:"
-Write-Host "  node scripts/acp-smoke.mjs --command ""node $demoBin -c $cordisPath"" --cwd ""C:\your\vault"""
-Write-Host ""
-Write-Host "In Obsidian plugin settings, set 'DSH ACP command' to:"
-Write-Host "  node $demoBin -c $cordisPath"
-Write-Host ""
-Write-Host "To change model: edit $cordisPath (available: deepseek-v4-flash / deepseek-v4-pro)"
+Write-Host "Then click 'Diagnose' (or run a smoke test) in the plugin."

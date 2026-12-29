@@ -32,7 +32,7 @@ export interface VaultContext {
 }
 
 export interface BridgeConfig {
-    /** ACP 启动命令（如 "dsh --profile acp" 或 "dsh-acp-demo -c C:\\path\\cordis.yml"）；留空自动检测。 */
+    /** ACP 启动命令（默认 "dsh --profile acp"，即对话里说的正式入口）；留空自动检测。 */
     command?: string;
     /** 工作目录（Vault 根路径）；作为 ACP 进程 cwd，让 Harness 的 fs/bash 工具直接读写 Vault。 */
     vaultPath?: string;

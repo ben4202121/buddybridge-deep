@@ -1,31 +1,38 @@
-// ==================== 一键配置 DSH ACP 后端 (Phase 1.1) ====================
-// 把 scripts/setup-acp.ps1 的逻辑移植为跨平台 TS 模块，供设置页「一键配置后端」按钮调用。
-// 纯函数直接可测；执行侧通过注入的 SetupContext 提供 fs / 进程 / npm 查询能力，
-// 单测用内存 mock，不触发真实网络与安装。
+// ==================== 一键配置 DSH ACP 后端（Phase 1.2 · bundle 式 profile） ====================
+// dsh >= 0.2 起，ACP 服务器不再是独立的 dsh-acp-demo bin，而是官方 profile bundle
+// @deepseek-ai/dsh-acp-app（配合基座 @deepseek-ai/dsh-base）。
+// 正确装配 = profile 目录里只有两样东西：
+//   package.json        dsh.profile.bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-acp-app']
+//   cordis.patch.yml    用户层补丁（只覆盖 ACP 的 provider / model）
+// 启动 = `dsh --profile acp`；cwd 即 Vault 根目录，工具（read/write/edit/glob/grep/pwsh）
+// 与 ACP stdio 传输全部由 bundle 带进来。
 //
-// 流程（对应 setup-acp.ps1）：
-//   探测 dsh → 确定配套 demo 版本 → dsh plugin add demo → 写 pnpm-workspace.yaml
-//   → 归一化 package.json（无 BOM）→ pnpm install（编译 koffi）→ 写 cordis.yml
-//   → 组装 ACP 命令（node <demo>/lib/bin.js -c <cordis.yml>）
+// 旧的「装 dsh-acp-demo + 手写 cordis.yml + node bin.js -c」在 0.2+ 上必然失败：
+// demo 包停更在 0.1.x，其 node_modules 里没有 dsh-llm-deepseek / dsh-fs-sandbox，
+// loader 整棵树加载失败 → 进程退出码 1；而且它的依赖里根本没有 dsh-tool-fs，
+// 即使侥幸跑起来，agent 也没有任何文件工具、读不了 Vault。
+// 另外 dsh 启动时会用空壳重写 profile 的 cordis.yml，往那里手写插件树本来就是错的文件。
+//
+// 纯函数直接可测；执行侧通过注入的 SetupContext 提供 fs / 进程能力，
+// 单测用内存 mock，不触发真实网络与安装。
 
 import * as path from 'path';
 
 // ==================== 常量 ====================
 
-/** 已知可用的 demo 版本（新→旧）。dsh 与 demo 版本号同轨（0.1.1-rc.2 ↔ 0.1.1-rc.2）。 */
-export const KNOWN_DEMO_VERSIONS = [
-    '0.1.1-rc.2',
-    '0.1.1-rc.1',
-    '0.1.0-rc.8',
-    '0.1.0-rc.7',
-] as const;
-
+export const DSH_NPM_PACKAGE = '@deepseek-ai/dsh';
+/** 官方 ACP app bundle：ACP stdio 传输 + 进程/会话生命周期。 */
+export const ACP_APP_BUNDLE = '@deepseek-ai/dsh-acp-app';
+/** 基座 bundle：llm / fs / tool-fs / tool-fs-search / tool-pwsh / sandbox 等内核与工具。 */
+export const BASE_BUNDLE = '@deepseek-ai/dsh-base';
+/** bundle 式 ACP 自此版本起提供；更早的 dsh 只有 dsh-acp-demo 独立 bin。 */
+export const MIN_BUNDLE_DSH_VERSION = '0.2.0';
+/** profile 名：`dsh --profile acp` 即加载 $DSH_HOME/profiles/acp。 */
+export const PROFILE_NAME = 'acp';
 export const DEFAULT_MODEL = 'deepseek-v4-flash';
 export const DEFAULT_PROVIDER = 'deepseek-official';
-export const DSH_NPM_PACKAGE = '@deepseek-ai/dsh';
-export const DEMO_NPM_PACKAGE = '@deepseek-ai/dsh-acp-demo';
 
-/** model/provider 写入 cordis.yml 前须通过白名单校验（防 YAML 注入到用户自己的 profile）。 */
+/** model/provider 写入 cordis.patch.yml 前须通过白名单校验（防 YAML 注入到用户自己的 profile）。 */
 const MODEL_PROVIDER_RE = /^[A-Za-z0-9._-]+$/;
 
 // ==================== 纯函数 ====================
@@ -36,148 +43,65 @@ export function parseDshVersion(output: string): string {
     return m ? m[1] : 'unknown';
 }
 
-/** dsh 版本 → 配套 demo 版本（版本号同轨）；未知时回落已知可用第一个。 */
-export function defaultDemoVersionFor(dshVersion: string | null | undefined): string {
-    const v = (dshVersion || '').trim();
-    if (v && v !== 'unknown' && /^\d+\.\d+\.\d+/.test(v)) {
-        return v;
-    }
-    return KNOWN_DEMO_VERSIONS[0];
-}
-
-/** 在已知版本列表里挑选一个可用的 demo 版本；未发布版本剔除。 */
-export function pickDemoVersion(demoVersion: string, published: string[] | null): string {
-    if (!published || published.length === 0) return demoVersion;
-    if (published.includes(demoVersion)) return demoVersion;
-    const fallback = KNOWN_DEMO_VERSIONS.find(v => published.includes(v))
-        ?? published[published.length - 1];
-    return fallback || demoVersion;
-}
-
-/** 生成 pnpm-workspace.yaml（pnpm 11：autoInstallPeers + allowBuilds koffi）。 */
-export function buildPnpmWorkspaceYaml(): string {
-    return [
-        'autoInstallPeers: true',
-        '',
-        'allowBuilds:',
-        '  koffi: true',
-        '',
-    ].join('\n');
+/** 取 major.minor.patch 数字三元组；预发布后缀（-rc.2 等）不参与比较。 */
+export function parseVersionTriple(version: string | null | undefined): [number, number, number] | null {
+    const m = String(version || '').trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
 /**
- * 合并已有 pnpm-workspace.yaml：
- * 去掉旧的 onlyBuiltDependencies / allowBuilds 块、autoInstallPeers:false → true，
- * 缺 autoInstallPeers 时补上，末尾追加 allowBuilds.koffi。其余行（packageManager 等）原样保留。
+ * 该 dsh 版本是否支持 bundle 式 ACP（>= 0.2.0）。
+ * 预发布版本按同一 major.minor.patch 处理：0.2.0-rc.2 已带 dsh-acp-app，视为可用。
  */
-export function mergePnpmWorkspaceYaml(existing: string): string {
-    const lines = (existing || '').split(/\r?\n/);
-    const out: string[] = [];
-    let skipping: 'onlyBuiltDependencies' | 'allowBuilds' | null = null;
-    let hasAutoInstallPeers = false;
-    for (const line of lines) {
-        if (skipping) {
-            if (/^\s/.test(line) || line.trim() === '') continue;
-            skipping = null;
-        }
-        if (/^\s*onlyBuiltDependencies\s*:/.test(line)) { skipping = 'onlyBuiltDependencies'; continue; }
-        if (/^\s*allowBuilds\s*:/.test(line)) { skipping = 'allowBuilds'; continue; }
-        if (/^\s*autoInstallPeers\s*:/.test(line)) {
-            hasAutoInstallPeers = true;
-            out.push(line.replace(/:\s*false.*/, ': true'));
-            continue;
-        }
-        out.push(line);
+export function isBundleAcpVersion(version: string | null | undefined): boolean {
+    const got = parseVersionTriple(version);
+    const min = parseVersionTriple(MIN_BUNDLE_DSH_VERSION);
+    if (!got || !min) return false;
+    for (let i = 0; i < 3; i += 1) {
+        if (got[i] !== min[i]) return got[i] > min[i];
     }
-    while (out.length && out[out.length - 1].trim() === '') out.pop();
-    if (!hasAutoInstallPeers) out.unshift('autoInstallPeers: true');
-    return [...out, '', 'allowBuilds:', '  koffi: true', ''].join('\n');
+    return true;
 }
 
 /**
- * 归一化 profile package.json：删除 pnpm 字段，输出 UTF-8 无 BOM。
- * （BOM 会让 dsh 的 JSON.parse 抛 "Unexpected token '<feff>'"；pnpm 11 的 allowBuilds 已移到 workspace yaml）
+ * 生成 profile package.json：两个 bundle 决定整棵树。
+ * 这里刻意不写 dependencies —— bundle 由 dsh 的安装锚点解析，不需要 pnpm install。
  */
-export function normalizeProfilePackageJson(content: string): string {
-    const cleaned = content.replace(/^\uFEFF/, '');
-    let obj: unknown;
-    try {
-        obj = JSON.parse(cleaned);
-    } catch {
-        return content; // 非 JSON：原样返回，不销毁未知文件
-    }
-    if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return content;
-    const rec = obj as Record<string, unknown>;
-    delete rec.pnpm;
-    return JSON.stringify(rec, null, 2);
+export function buildProfilePackageJson(): string {
+    const manifest = {
+        name: `dsh-profile-${PROFILE_NAME}`,
+        private: true,
+        dsh: {
+            profile: {
+                bundles: [BASE_BUNDLE, ACP_APP_BUNDLE],
+            },
+        },
+    };
+    return `${JSON.stringify(manifest, null, 2)}\n`;
 }
 
-/** cordis.yml 内容参数。 */
-export interface CordisOptions {
+/** cordis.patch.yml 参数。 */
+export interface PatchOptions {
     model: string;
     provider: string;
-    /** 绝对路径，直接写入（Windows 反斜杠原样保留，YAML 明文标量可接受）。 */
-    persistenceRoot: string;
 }
 
 /**
- * 生成 cordis.yml（顶层插件树；供 demo bin `-c` 使用）。
- *
- * 除 acp-demo 自带的 agent-spine-demo（goal/job/skill 工具）外，这里显式挂载
- * 「文件访问工具栈」，否则会话里模型看不到 read/write/edit/grep/glob，表现为
- * 读不了知识库（Vault）：
- *   - subprocess（dsh-subprocess-local）：tool-fs-search（grep/glob）的执行底座
- *   - tool-fs：read / write / edit（read_image 在有 attachments 时才挂载）
- *   - tool-fs-search：grep / glob（内置 ripgrep，无需系统 rg）
- * 三者都是 dsh 自带的 in-box 插件，经 `~/.dsh/profiles/node_modules` 平面回退目录
- * （dsh-app-boot 维护的符号链接）即可解析，无需额外写入 profile 的 package.json。
+ * 生成 profile 的用户层补丁：只覆盖 ACP 的模型通道。
+ * 不改动 bundle 带来的任何一行（fs / tools / sandbox 全部保留默认）。
  */
-export function buildCordisYml(opts: CordisOptions): string {
-    const { model, provider, persistenceRoot } = opts;
+export function buildPatchYml(opts: PatchOptions): string {
+    const { model, provider } = opts;
     return [
-        '- id: llm-deepseek',
-        "  name: '@deepseek-ai/dsh-llm-deepseek'",
-        '  config:',
-        '    thinking: enabled',
-        '    models:',
-        `      - id: ${model}`,
-        '- id: system-prompt',
-        "  name: '@deepseek-ai/dsh-system-prompt'",
-        '  config:',
-        '    persona: >-',
-        '      You are a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}.',
-        '- id: agent-instructions',
-        "  name: '@deepseek-ai/dsh-agent-instructions'",
-        '  config:',
-        '    maxBytes: 65536',
-        '- id: sandbox-policy',
-        "  name: '@deepseek-ai/dsh-sandbox-policy'",
-        '  config:',
-        '    mode: workspace-write',
-        '    workspaceRoot: !!js process.cwd()',
-        '- id: approval',
-        "  name: '@deepseek-ai/dsh-user-approval'",
-        '  config:',
-        '    policy: ask',
-        '- id: fs-sandbox',
-        "  name: '@deepseek-ai/dsh-fs-sandbox'",
-        '  config:',
-        '    cwd: !!js process.cwd()',
-        '- id: subprocess',
-        "  name: '@deepseek-ai/dsh-subprocess-local'",
-        '- id: tool-fs',
-        "  name: '@deepseek-ai/dsh-tool-fs'",
-        '- id: tool-fs-search',
-        "  name: '@deepseek-ai/dsh-tool-fs-search'",
-        '  config:',
-        '    sampleOverCapGlobResults: false',
-        '- id: acp-demo',
-        "  name: '@deepseek-ai/dsh-acp-demo'",
+        '# BuddyBridge Deep 生成的用户层补丁（每次「一键配置后端」都会重写本文件）。',
+        '# 基座与工具来自 package.json 里的 dsh-base + dsh-acp-app 两个 bundle，',
+        '# 这里只覆盖 ACP 的模型通道；换模型只改下面两行即可。',
+        '',
+        '- id: acp',
         '  config:',
         `    provider: ${provider}`,
         `    model: ${model}`,
-        `    persistenceRoot: ${persistenceRoot}`,
-        '    workspaceContext: false',
         '',
     ].join('\n');
 }
@@ -188,8 +112,7 @@ export interface ProfilePaths {
     profileDir: string;
     cordisPath: string;
     packageJsonPath: string;
-    workspaceYamlPath: string;
-    sessionsRoot: string;
+    patchPath: string;
 }
 
 /** 计算 profile 路径（DSH_HOME 环境变量优先，缺省 ~/.dsh）。 */
@@ -197,15 +120,19 @@ export function computeProfilePaths(homeDir: string, envDshHome?: string): Profi
     const dshHome = envDshHome && envDshHome.trim()
         ? envDshHome.trim()
         : path.join(homeDir, '.dsh');
-    const profileDir = path.join(dshHome, 'profiles', 'acp');
+    const profileDir = path.join(dshHome, 'profiles', PROFILE_NAME);
     return {
         dshHome,
         profileDir,
         cordisPath: path.join(profileDir, 'cordis.yml'),
         packageJsonPath: path.join(profileDir, 'package.json'),
-        workspaceYamlPath: path.join(profileDir, 'pnpm-workspace.yaml'),
-        sessionsRoot: path.join(profileDir, '.sessions'),
+        patchPath: path.join(profileDir, 'cordis.patch.yml'),
     };
+}
+
+/** ACP 启动命令：正式入口，插件按空格切分后直接 spawn。 */
+export function computeAcpCommand(): string {
+    return `dsh --profile ${PROFILE_NAME}`;
 }
 
 // ==================== 执行上下文（可注入，便于测试） ====================
@@ -225,8 +152,6 @@ export interface SetupContext {
     mkdir(p: string): boolean;
     /** 执行命令（非 shell），等待结束并捕获输出。 */
     exec(program: string, args: string[], opts?: { cwd?: string }): Promise<SpawnResult>;
-    /** 查询 npm 包已发布版本（失败返回 null）。 */
-    npmVersions(pkg: string): Promise<string[] | null>;
     /** 解析可执行文件（复用 cli.resolveExecutable 语义）。 */
     resolveExecutable(program: string): string | null;
     /** 解析 .cmd/.bat shim 的真实 JS 入口（复用 cli.resolveShimTarget 语义）。 */
@@ -266,10 +191,7 @@ export interface SetupStep {
 export interface SetupOptions {
     model?: string;
     provider?: string;
-    demoVersion?: string;
-    /** 允许 `npm install -g pnpm`（UI 由确认框授权后置 true；默认 false）。 */
-    allowInstallPnpm?: boolean;
-    /** 允许 `npm install -g @deepseek-ai/dsh`（默认 false）。 */
+    /** 允许 `npm install -g @deepseek-ai/dsh`（UI 由确认框授权后置 true；默认 false）。 */
     allowInstallDsh?: boolean;
     onStep?: (name: string, status: SetupStepStatus, detail?: string) => void;
 }
@@ -281,12 +203,7 @@ export interface SetupResult {
     acpCommand?: string;
     error?: string;
     /** 稳定错误码，供 UI 做结构化分支（避免匹配文案）。 */
-    errorCode?: 'NO_DSH' | 'NO_PNPM' | 'INSTALL_FAILED' | 'PLUGIN_ADD_FAILED' | 'PNPM_INSTALL_FAILED' | 'WRITE_FAILED';
-}
-
-/** 把 pnpm install 输出中可接受的警告单独挑出（ERR_PNPM_IGNORED_BUILDS 不算失败）。 */
-function isAcceptablePnpmFailure(stdout: string, stderr: string): boolean {
-    return /ERR_PNPM_IGNORED_BUILDS/.test(`${stdout}\n${stderr}`);
+    errorCode?: 'NO_DSH' | 'INSTALL_FAILED' | 'DSH_TOO_OLD' | 'WRITE_FAILED' | 'PROFILE_INVALID';
 }
 
 /** 执行 dsh 命令（返回实际 exit code；null 表示无法解析时按 1 处理）。 */
@@ -295,8 +212,11 @@ async function execDsh(ctx: SetupContext, dshPath: string, args: string[], cwd?:
     return ctx.exec(target.program, [...target.args, ...args], cwd ? { cwd } : undefined);
 }
 
+/** dump-config 输出里必须出现的行：ACP bundle 已插入 + 文件工具已挂载。 */
+const VERIFY_MARKERS = [ACP_APP_BUNDLE, 'dsh-tool-fs'];
+
 /**
- * 一键配置后端主流程。执行顺序与 setup-acp.ps1 一致。
+ * 一键配置后端主流程。
  * 所有写盘/全局安装均发生在调用方（UI）已确认的前提下。
  */
 export async function runBackendSetup(ctx: SetupContext, opts: SetupOptions = {}): Promise<SetupResult> {
@@ -308,7 +228,7 @@ export async function runBackendSetup(ctx: SetupContext, opts: SetupOptions = {}
         opts.onStep?.(name, ok ? 'ok' : 'fail', detail);
     };
 
-    // 写入 cordis.yml 前校验 model/provider（防 YAML 注入）
+    // 写入 cordis.patch.yml 前校验 model/provider（防 YAML 注入）
     if (!MODEL_PROVIDER_RE.test(model) || !MODEL_PROVIDER_RE.test(provider)) {
         report('校验配置', false, 'model/provider 包含非法字符');
         return { ok: false, steps, error: 'model/provider 参数非法', errorCode: 'INSTALL_FAILED' };
@@ -338,119 +258,60 @@ export async function runBackendSetup(ctx: SetupContext, opts: SetupOptions = {}
     }
     report('检测 dsh', true, dshPath);
 
-    // ---- 1. 确定配套 demo 版本 ----
-    opts.onStep?.('确定配套 demo 版本', 'running');
-    let dshVersion = 'unknown';
+    // ---- 1. 版本闸门：bundle 式 ACP 需要 dsh >= 0.2 ----
     const verRes = await execDsh(ctx, dshPath, ['--version']);
-    if (verRes.code === 0) dshVersion = parseDshVersion(verRes.stdout);
-    let demoVersion = opts.demoVersion || defaultDemoVersionFor(dshVersion);
-    const published = await ctx.npmVersions(DEMO_NPM_PACKAGE);
-    demoVersion = pickDemoVersion(demoVersion, published);
-    report('确定配套 demo 版本', true, `dsh=${dshVersion} → ${DEMO_NPM_PACKAGE}@${demoVersion}`);
+    const dshVersion = verRes.code === 0 ? parseDshVersion(verRes.stdout) : 'unknown';
+    if (!isBundleAcpVersion(dshVersion)) {
+        const detail = dshVersion === 'unknown'
+            ? `无法识别 dsh 版本（输出：${(verRes.stdout || verRes.stderr || '').trim().slice(0, 120) || '空'}）；bundle 式 ACP 需要 dsh >= ${MIN_BUNDLE_DSH_VERSION}`
+            : `dsh ${dshVersion} 过旧；bundle 式 ACP 需要 >= ${MIN_BUNDLE_DSH_VERSION}。请先升级：npm install -g ${DSH_NPM_PACKAGE}@latest`;
+        report('校验 dsh 版本', false, detail);
+        return { ok: false, steps, error: detail, errorCode: 'DSH_TOO_OLD' };
+    }
+    report('校验 dsh 版本', true, `dsh ${dshVersion}（>= ${MIN_BUNDLE_DSH_VERSION}，支持 ${ACP_APP_BUNDLE}）`);
 
-    // ---- 2. profile 目录 + dsh plugin add demo ----
+    // ---- 2. profile 目录 ----
     const paths = computeProfilePaths(ctx.homeDir(), ctx.env('DSH_HOME'));
     if (!ctx.exists(paths.profileDir) && !ctx.mkdir(paths.profileDir)) {
-        report('装配 demo 到 acp profile', false, `无法创建目录：${paths.profileDir}`);
+        report('准备 profile 目录', false, `无法创建目录：${paths.profileDir}`);
         return { ok: false, steps, error: '无法创建 profile 目录', errorCode: 'WRITE_FAILED' };
     }
-    opts.onStep?.('装配 demo 到 acp profile', 'running');
-    const addRes = await execDsh(ctx, dshPath, ['plugin', '--profile', 'acp', 'add', `${DEMO_NPM_PACKAGE}@${demoVersion}`]);
-    const pkgRawAfter = ctx.readFile(paths.packageJsonPath);
-    // 失败时只容忍"已记录同版本 demo"（避免把上一次装的旧版本误判为本次成功）
-    const demoVersionRecorded = !!pkgRawAfter && pkgRawAfter.includes(demoVersion);
-    if (addRes.code !== 0 && !demoVersionRecorded) {
-        report('装配 demo 到 acp profile', false, (addRes.stderr || addRes.stdout || 'dsh plugin add 失败').substring(0, 300));
-        return { ok: false, steps, error: 'dsh plugin add 失败', errorCode: 'PLUGIN_ADD_FAILED' };
-    }
-    report('装配 demo 到 acp profile', true, demoVersionRecorded ? `package.json 已记录 ${demoVersion}` : '命令已执行');
+    report('准备 profile 目录', true, paths.profileDir);
 
-    // ---- 3. pnpm-workspace.yaml ----
-    const wsRaw = ctx.readFile(paths.workspaceYamlPath);
-    // 已有内容时合并保留其他配置（packageManager 等）；首次直接写基础模板
-    const wsWritten = ctx.writeFile(
-        paths.workspaceYamlPath,
-        wsRaw !== null ? mergePnpmWorkspaceYaml(wsRaw) : buildPnpmWorkspaceYaml(),
-    );
-    if (!wsWritten) {
-        report('配置 pnpm workspace', false, `写入失败：${paths.workspaceYamlPath}`);
-        return { ok: false, steps, error: '无法写入 pnpm-workspace.yaml', errorCode: 'WRITE_FAILED' };
+    // ---- 3. package.json（两个 bundle 决定整棵树） ----
+    if (!ctx.writeFile(paths.packageJsonPath, buildProfilePackageJson())) {
+        report('写入 profile package.json', false, `写入失败：${paths.packageJsonPath}`);
+        return { ok: false, steps, error: '无法写入 profile package.json', errorCode: 'WRITE_FAILED' };
     }
-    report('配置 pnpm workspace', true, 'autoInstallPeers + allowBuilds.koffi');
+    report('写入 profile package.json', true, `bundles: ${BASE_BUNDLE} + ${ACP_APP_BUNDLE}`);
 
-    // ---- 4. 归一化 package.json（无 BOM） ----
-    const pkgRaw = ctx.readFile(paths.packageJsonPath);
-    if (pkgRaw !== null) {
-        if (!ctx.writeFile(paths.packageJsonPath, normalizeProfilePackageJson(pkgRaw))) {
-            report('归一化 profile package.json', false, `写入失败：${paths.packageJsonPath}`);
-            return { ok: false, steps, error: '无法写入 profile package.json', errorCode: 'WRITE_FAILED' };
-        }
+    // ---- 4. cordis.patch.yml（只覆盖模型通道） ----
+    if (!ctx.writeFile(paths.patchPath, buildPatchYml({ model, provider }))) {
+        report('写入 cordis.patch.yml', false, `写入失败：${paths.patchPath}`);
+        return { ok: false, steps, error: '无法写入 cordis.patch.yml', errorCode: 'WRITE_FAILED' };
     }
-    report('归一化 profile package.json', true, pkgRaw !== null ? 'UTF-8 无 BOM' : 'package.json 不存在，跳过');
+    report('写入 cordis.patch.yml', true, `provider=${provider} model=${model}`);
 
-    // ---- 5. pnpm install（编译 koffi） ----
-    opts.onStep?.('安装依赖并编译 koffi', 'running');
-    let pnpmPath = ctx.resolveExecutable('pnpm');
-    if (!pnpmPath) {
-        if (opts.allowInstallPnpm) {
-            const npmTarget = resolveExecTarget(ctx, 'npm');
-            const pnpmInst = await ctx.exec(npmTarget.program, [...npmTarget.args, 'install', '-g', 'pnpm']);
-            if (pnpmInst.code !== 0) {
-                report('安装 pnpm', false, (pnpmInst.stderr || pnpmInst.stdout || '失败').substring(0, 300));
-                return { ok: false, steps, error: '无法安装 pnpm', errorCode: 'INSTALL_FAILED' };
-            }
-            pnpmPath = ctx.resolveExecutable('pnpm');
-        }
+    // ---- 5. 装配验证：树能组装出来、且带文件工具，才算真的可用 ----
+    opts.onStep?.('校验 profile 树', 'running');
+    const dump = await execDsh(ctx, dshPath, ['--profile', PROFILE_NAME, '--dump-config']);
+    if (dump.code !== 0) {
+        const detail = (dump.stderr || dump.stdout || 'dump-config 失败').trim().substring(0, 400);
+        report('校验 profile 树', false, detail);
+        return { ok: false, steps, error: `profile 树加载失败：${detail}`, errorCode: 'PROFILE_INVALID' };
     }
-    if (!pnpmPath) {
-        report('安装依赖并编译 koffi', false, '未找到 pnpm，且未授权自动安装');
-        return { ok: false, steps, error: '未找到 pnpm', errorCode: 'NO_PNPM' };
+    const composed = dump.stdout || '';
+    const missing = VERIFY_MARKERS.filter(marker => !composed.includes(marker));
+    if (missing.length > 0) {
+        const detail = `组装结果缺少：${missing.join('、')}`;
+        report('校验 profile 树', false, detail);
+        return { ok: false, steps, error: detail, errorCode: 'PROFILE_INVALID' };
     }
-    const pnpmTarget = resolveExecTarget(ctx, pnpmPath);
-    const pnpmRes = await ctx.exec(pnpmTarget.program, [...pnpmTarget.args, 'install'], { cwd: paths.profileDir });
-    if (pnpmRes.code !== 0 && !isAcceptablePnpmFailure(pnpmRes.stdout, pnpmRes.stderr)) {
-        report('安装依赖并编译 koffi', false, (pnpmRes.stderr || pnpmRes.stdout || 'pnpm install 失败').substring(0, 400));
-        return { ok: false, steps, error: 'pnpm install 失败', errorCode: 'PNPM_INSTALL_FAILED' };
-    }
-    report('安装依赖并编译 koffi', true, pnpmRes.code === 0 ? 'pnpm install 完成' : '完成（仅 ERR_PNPM_IGNORED_BUILDS 警告）');
+    report('校验 profile 树', true, 'ACP 传输与文件工具均已挂载');
 
-    // ---- 6. 写 cordis.yml ----
-    if (!ctx.writeFile(paths.cordisPath, buildCordisYml({ model, provider, persistenceRoot: paths.sessionsRoot }))) {
-        report('生成 cordis.yml', false, `写入失败：${paths.cordisPath}`);
-        return { ok: false, steps, error: '无法写入 cordis.yml', errorCode: 'WRITE_FAILED' };
-    }
-    report('生成 cordis.yml', true, paths.cordisPath);
-
-    // ---- 7. 组装 ACP 命令 ----
-    const acpCommand = computeAcpCommand(ctx, paths);
+    // ---- 6. 组装 ACP 命令 ----
+    const acpCommand = computeAcpCommand();
     report('组装 ACP 命令', true, acpCommand);
 
     return { ok: true, steps, acpCommand };
-}
-
-/** 从已装配的 profile 组装 ACP 启动命令：node <demo>/lib/bin.js -c <cordis.yml>。 */
-export function computeAcpCommand(ctx: SetupContext, paths: ProfilePaths): string {
-    const demoDir = path.join(paths.profileDir, 'node_modules', DEMO_NPM_PACKAGE);
-    let binPath = path.join(demoDir, 'lib', 'bin.js');
-    const pkgRaw = ctx.readFile(path.join(demoDir, 'package.json'));
-    if (pkgRaw) {
-        try {
-            const bin = (JSON.parse(pkgRaw) as { bin?: unknown }).bin;
-            if (typeof bin === 'string') {
-                binPath = path.join(demoDir, bin);
-            } else if (bin && typeof bin === 'object') {
-                const b = bin as Record<string, unknown>;
-                const v = b['dsh-acp-demo'] ?? Object.values(b)[0];
-                if (typeof v === 'string') binPath = path.join(demoDir, v);
-            }
-        } catch { /* 保持默认 lib/bin.js */ }
-    }
-    // 用裸 `node`（不用绝对路径）：生成命令要能被 resolveAcpCommand → splitCommand 还原，
-    // 绝对路径含空格（C:/Program Files/...）会被 splitCommand 误拆；且 dsh 本身依赖 node，
-    // 能跑 ACP 就必然有 node 在 PATH。
-    // 路径统一转正斜杠：JSON.stringify 不会再转义反斜杠，spawn 后 argv 与磁盘路径逐字符一致
-    // （反斜杠路径会变成双反斜杠，demo 侧做字符串比较/相对路径会出错）。
-    const binArg = binPath.replace(/\\/g, '/');
-    const cordisArg = paths.cordisPath.replace(/\\/g, '/');
-    return `node ${JSON.stringify(binArg)} -c ${JSON.stringify(cordisArg)}`;
 }

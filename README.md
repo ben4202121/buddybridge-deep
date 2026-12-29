@@ -27,31 +27,43 @@ Chat with DeepSeek Harness inside Obsidian — streaming replies, thinking block
 
 ## 安装 Installation
 
-### 1. 前置：DeepSeek Harness + ACP profile
+### 1. 前置：DeepSeek Harness（dsh ≥ 0.2）
 
 本插件通过标准 **ACP (Agent Client Protocol)** stdio JSON-RPC 与 DSH 通信，需要本机已安装
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）并装配 ACP profile。
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`）。**必须是 0.2.0 及以上**：
+0.2 起 ACP 才以官方 profile bundle（`@deepseek-ai/dsh-acp-app`）的形式发布。
 
-已装 `dsh` 的用户可一键装配（推荐）：
+装好 dsh 后二选一即可，两种方式写出的文件完全一样：
+
+**A. 插件内一键配置（推荐）**：设置页 →「一键配置后端」→ 开始配置。插件会探测 dsh 版本、
+写入 `~/.dsh/profiles/acp/`、再用 `dsh --profile acp --dump-config` 验证 ACP 传输与文件工具都已挂载。
+
+**B. 命令行脚本**：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup-acp.ps1
 ```
 
-脚本会自动安装配套的 `@deepseek-ai/dsh-acp-demo` 到 `~/.dsh/profiles/acp`、编译 koffi 原生库并生成
-`cordis.yml`，最后打印实际启动命令，形如：
+装配完成后 `~/.dsh/profiles/acp` 里只有两个文件：
 
 ```text
-node C:\Users\<you>\.dsh\profiles\acp\node_modules\@deepseek-ai\dsh-acp-demo\lib\bin.js -c C:\Users\<you>\.dsh\profiles\acp\cordis.yml
+package.json        # dsh.profile.bundles = [@deepseek-ai/dsh-base, @deepseek-ai/dsh-acp-app]
+cordis.patch.yml    # 只覆盖 ACP 的 provider / model
 ```
 
-> 注意：`dsh --profile acp` **不会**加载 ACP 服务器——demo 包不是 profile bundle，必须用上面的独立 bin 命令。
+- 不需要 pnpm，也不会往 profile 里装 `node_modules`：bundle 由 dsh 自身的安装锚点解析。
+- 启动命令就是 **`dsh --profile acp`**（插件默认值）。
+- `cordis.yml` 是 dsh 每次启动重写的空壳根文件，**不要往里手写插件树**。
+
+> 早期版本用的是 `@deepseek-ai/dsh-acp-demo` 独立 bin + 手写 `cordis.yml`。该包停更在 0.1.x，
+> 在 0.2+ 上会因 `Cannot find package '@deepseek-ai/dsh-llm-deepseek' / 'dsh-fs-sandbox'` 直接退出码 1；
+> 而且它的依赖里没有 `dsh-tool-fs`，即使跑起来 agent 也没有任何文件工具。这条老路已废弃。
 
 ### 2. 安装插件本体
 
 1. 复制 `main.js` / `manifest.json` / `styles.css` 到 `<你的Vault>/.obsidian/plugins/buddybridge-deep/`
 2. Obsidian 设置 → 第三方插件 → 开启「BuddyBridge Deep」
-3. 设置页 →「DSH ACP 命令」填好启动命令 → 点「诊断连接」验证
+3. 设置页 →「DSH ACP 命令」保持默认 `dsh --profile acp` → 点「诊断连接」验证
 
 ## 配置 Configuration
 

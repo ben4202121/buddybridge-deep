@@ -1,5 +1,5 @@
-// ==================== 一键配置后端：进度 Modal（Phase 1.1） ====================
-// 引导式流程：确认 → 逐步执行（runBackendSetup）→ 失败可授权全局装 pnpm/dsh 重试
+// ==================== 一键配置后端：进度 Modal（Phase 1.2 · bundle 式 profile） ====================
+// 引导式流程：确认 → 逐步执行（runBackendSetup）→ 失败可授权全局装 dsh 重试
 // → 成功自动回填 acpCommand 并 saveSettings → 可选冒烟检验。
 
 import { App, Modal, Notice } from 'obsidian';
@@ -13,7 +13,6 @@ export class BackendSetupModal extends Modal {
     private stepsEl: HTMLElement | null = null;
     private actionsEl: HTMLElement | null = null;
     private allowInstallDsh = false;
-    private allowInstallPnpm = false;
     private stepRows = new Map<string, { icon: HTMLElement; detail: HTMLElement }>();
 
     constructor(app: App, plugin: BuddyBridgePlugin) {
@@ -41,14 +40,14 @@ export class BackendSetupModal extends Modal {
         });
         const ul = contentEl.createEl('ul', { cls: 'buddybridge-setup-list' });
         const items = [
-            '探测 dsh，并自动确定配套的 dsh-acp-demo 版本',
-            '写入 ~/.dsh/profiles/acp/（package.json / pnpm-workspace.yaml / cordis.yml）',
-            '在 profile 目录运行 pnpm install 编译 koffi 原生库',
+            '探测 dsh，并确认版本支持 bundle 式 ACP（>= 0.2.0）',
+            '写入 ~/.dsh/profiles/acp/（package.json / cordis.patch.yml）',
+            '运行 dsh --profile acp --dump-config，确认 ACP 传输与文件工具都已挂载',
             '自动把启动命令填入「DSH ACP 命令」并保存',
         ];
         for (const it of items) ul.createEl('li', { text: it });
         contentEl.createEl('p', {
-            text: '若本机未安装 pnpm 或 dsh，会在对应步骤经你确认后全局安装（npm install -g）。',
+            text: '不需要 pnpm，也不会往 profile 里装 node_modules。若本机未安装 dsh，会在对应步骤经你确认后全局安装（npm install -g）。',
             cls: 'buddybridge-setup-warn',
         });
 
@@ -94,7 +93,6 @@ export class BackendSetupModal extends Modal {
         return {
             onStep: (name, status, detail) => this.addStep(name, status, detail),
             allowInstallDsh: this.allowInstallDsh,
-            allowInstallPnpm: this.allowInstallPnpm,
         };
     }
 
@@ -125,21 +123,17 @@ export class BackendSetupModal extends Modal {
     }
 
     private async onFailure(result: SetupResult): Promise<void> {
-        // 缺 pnpm / dsh 且未授权时，询问是否自动安装后重试（按稳定错误码分支，不匹配文案）
+        // 缺 dsh 且未授权时，询问是否自动安装后重试（按稳定错误码分支，不匹配文案）
         const needDsh = result.errorCode === 'NO_DSH';
-        const needPnpm = result.errorCode === 'NO_PNPM';
-        if ((needDsh && !this.allowInstallDsh) || (needPnpm && !this.allowInstallPnpm)) {
+        if (needDsh && !this.allowInstallDsh) {
             // 失败原因已由 onStep 渲染为步骤行，这里只补充询问
             this.clearActions();
             if (!this.actionsEl) return;
             const msg = this.actionsEl.createDiv({ cls: 'buddybridge-setup-warn' });
-            msg.setText(needDsh
-                ? '未找到 dsh（DeepSeek Harness）。是否用 npm 全局安装？'
-                : '未找到 pnpm。是否用 npm 全局安装？');
+            msg.setText('未找到 dsh（DeepSeek Harness）。是否用 npm 全局安装？');
             const install = this.actionsEl.createEl('button', { text: '自动安装', cls: 'mod-cta' });
             install.onclick = () => {
-                if (needDsh) this.allowInstallDsh = true;
-                if (needPnpm) this.allowInstallPnpm = true;
+                this.allowInstallDsh = true;
                 void this.run();
             };
             const cancel = this.actionsEl.createEl('button', { text: '取消' });
@@ -150,6 +144,10 @@ export class BackendSetupModal extends Modal {
         this.addStep('失败', 'fail', result.error ?? '未知错误');
         this.clearActions();
         if (!this.actionsEl) return;
+        if (result.errorCode === 'DSH_TOO_OLD') {
+            const hint = this.actionsEl.createDiv({ cls: 'buddybridge-setup-warn' });
+            hint.setText('请先升级 DeepSeek Harness：npm install -g @deepseek-ai/dsh@latest');
+        }
         const retry = this.actionsEl.createEl('button', { text: '重试', cls: 'mod-cta' });
         retry.onclick = () => void this.run();
         const close = this.actionsEl.createEl('button', { text: '关闭' });

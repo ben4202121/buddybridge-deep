@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { resolveExecutable, resolveShimTarget } from '../bridges/deep/cli';
-import { resolveExecTarget, type SetupContext, type SpawnResult } from './setup';
+import type { SetupContext, SpawnResult } from './setup';
 
 /** 执行命令并等待结束（非 shell；.cmd/.bat 若无法转 JS 入口则退化 shell:true）。 */
 async function runProcess(program: string, args: string[], cwd?: string): Promise<SpawnResult> {
@@ -41,7 +41,7 @@ async function runProcess(program: string, args: string[], cwd?: string): Promis
 
 /** 构建生产用 SetupContext。npm 走 resolveExecTarget 直启（绕开 .cmd/GBK/空格）。 */
 export function createHostSetupContext(): SetupContext {
-    const base = {
+    return {
         homeDir: () => os.homedir(),
         env: (name: string) => process.env[name],
         exists: (p: string) => pathExists(p),
@@ -75,29 +75,6 @@ export function createHostSetupContext(): SetupContext {
         resolveExecutable,
         resolveShimTarget,
     };
-    const ctx: SetupContext = {
-        ...base,
-        npmVersions: async (pkg: string): Promise<string[] | null> => {
-            try {
-                const npmPath = base.resolveExecutable('npm');
-                if (!npmPath) return null;
-                // npm 是 .cmd shim：经 resolveExecTarget 转 node <npm-cli.js> 直启
-                const target = resolveExecTarget(ctx, npmPath);
-                const res = await runProcess(target.program, [...target.args, 'view', pkg, 'versions', '--json']);
-                if (res.code !== 0) return null;
-                const trimmed = res.stdout.trim();
-                if (!trimmed) return null;
-                const parsed: unknown = JSON.parse(trimmed);
-                if (Array.isArray(parsed)) {
-                    return parsed.filter((v): v is string => typeof v === 'string');
-                }
-                return null;
-            } catch {
-                return null;
-            }
-        },
-    };
-    return ctx;
 }
 
 /** 路径是否存在（文件或目录均可）。 */

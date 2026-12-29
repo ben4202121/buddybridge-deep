@@ -38,5 +38,4 @@ if (-not $plain.StartsWith('sk-')) {
 
 Write-Host ('已写入用户环境变量 DEEPSEEK_API_KEY（长度 ' + $plain.Trim().Length + '）。') -ForegroundColor Green
 Write-Host '下一步：完全退出 Obsidian（确认任务管理器里 Obsidian.exe 已结束）后重新打开，再发消息测试。' -ForegroundColor Cyan
-$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
-Write-Host ('验证可选：node scripts\acp-smoke.mjs --command "node {0}\profiles\acp\node_modules\@deepseek-ai\dsh-acp-demo\lib\bin.js -c {0}\profiles\acp\cordis.yml"' -f $dshHome)
+Write-Host '验证可选：node scripts\acp-smoke.mjs --command "dsh --profile acp"'

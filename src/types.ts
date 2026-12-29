@@ -41,7 +41,7 @@ export const FONT_SIZE_MIN = 12;
 export const FONT_SIZE_MAX = 18;
 
 export interface BuddyBridgeSettings {
-    /** ACP 启动命令，如 "dsh --profile acp" 或 "dsh-acp-demo -c <path>"; 留空自动检测 */
+    /** ACP 启动命令，默认 "dsh --profile acp"; 留空自动检测 */
     acpCommand: string;
     maxConversations: number;
     primaryColor: string;

@@ -24,14 +24,14 @@ const DICT: Record<string, DictEntry> = {
     'set.connHeading': { zh: '连接配置', en: 'Connection' },
     'set.setupName': { zh: '一键配置后端', en: 'One-click Backend Setup' },
     'set.setupDesc': {
-        zh: '自动探测 dsh、装配 dsh-acp-demo、编译 koffi 并生成配置文件，完成后自动填入 ACP 命令。写入 ~/.dsh 或全局安装 pnpm/dsh 前均会先征求确认。',
-        en: 'Detects dsh, assembles dsh-acp-demo, compiles koffi and generates config files, then auto-fills the ACP command. Asks for confirmation before writing ~/.dsh or installing pnpm/dsh globally.',
+        zh: '自动探测 dsh 并确认版本 ≥ 0.2，在 ~/.dsh/profiles/acp 写入 bundle 式 profile（dsh-base + dsh-acp-app）与模型补丁，再用 dump-config 校验文件工具已挂载，完成后自动填入 ACP 命令。不需要 pnpm；写入 ~/.dsh 或全局安装 dsh 前均会先征求确认。',
+        en: 'Detects dsh (requires >= 0.2), writes a bundle-based profile (dsh-base + dsh-acp-app) with a model patch into ~/.dsh/profiles/acp, verifies via dump-config that file tools are mounted, then auto-fills the ACP command. No pnpm needed; asks for confirmation before writing ~/.dsh or installing dsh globally.',
     },
     'set.setupBtn': { zh: '开始配置', en: 'Start Setup' },
     'set.cmdName': { zh: 'DSH ACP 命令', en: 'DSH ACP Command' },
     'set.cmdDesc': {
-        zh: '启动 ACP stdio 服务器的命令。默认 `dsh --profile acp`。也可填 `dsh-acp-demo -c <路径>` 或自定义命令。',
-        en: 'Command to start the ACP stdio server. Default `dsh --profile acp`. Can also be `dsh-acp-demo -c <path>` or a custom command.',
+        zh: '启动 ACP stdio 服务器的命令。默认 `dsh --profile acp`，无需改动。',
+        en: 'Command to start the ACP stdio server. Default `dsh --profile acp` — no change needed.',
     },
     'set.timeoutName': { zh: '请求超时时长（秒）', en: 'Request Timeout (seconds)' },
     'set.timeoutDesc': {
